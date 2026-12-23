@@ -1,0 +1,12 @@
+.zig-cache/
+zig-out/
+zig-pkg/
+vendor/
+*.safetensors
+*.qstate
+*.bin
+*.idx
+*.jsonl
+*.tsv
+*.ptx
+*.cubin

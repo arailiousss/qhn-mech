@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>qhn-mech — Live Checkpoint Microscope</title>
+<style>
+  :root { --bg:#090c12; --p:#111723; --p2:#161e2e; --b:#253047; --t:#e6edf7; --m:#8b9bb4; --c1:#38bdf8; --c2:#f59e0b; --cg:#a78bfa; --ce:#34d399; --cr:#fb7185; --mono:ui-monospace,Menlo,Consolas,monospace; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--t); font-family:Inter,system-ui,sans-serif; font-size:13.5px; }
+  header { padding:14px 22px; background:var(--p); border-bottom:1px solid var(--b); display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; }
+  h1 { margin:0; font-size:15px; }
+  .meta { font-family:var(--mono); font-size:12px; color:var(--c1); }
+  main { max-width:1440px; margin:0 auto; padding:18px 22px 40px; display:grid; gap:16px; }
+  .bar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; background:var(--p); border:1px solid var(--b); padding:12px 14px; border-radius:10px; }
+  input, select, button { background:var(--p2); color:var(--t); border:1px solid var(--b); border-radius:7px; padding:6px 10px; font-family:var(--mono); font-size:12px; }
+  button { cursor:pointer; font-weight:700; border-color:var(--c1); color:var(--c1); }
+  button:hover { background:rgba(56,189,248,0.16); }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  @media (max-width:960px) { .grid { grid-template-columns:1fr; } }
+  .card { background:var(--p); border:1px solid var(--b); border-radius:10px; padding:14px; overflow:auto; }
+  .card h2 { margin:0 0 10px; font-size:13.5px; color:var(--c2); font-family:var(--mono); }
+  table { width:100%; border-collapse:collapse; font-family:var(--mono); font-size:11.5px; }
+  th, td { padding:5px 7px; border-bottom:1px solid var(--b); text-align:right; }
+  th:first-child, td:first-child { text-align:left; }
+  th { color:var(--m); background:var(--p2); }
+  canvas { display:block; background:#0a0e17; border:1px solid var(--b); border-radius:8px; width:100%; height:auto; }
+  .pos { color:var(--ce); } .neg { color:var(--cr); }
+</style>
+</head>
+<body>
+<header>
+  <div><h1>qhn-mech — Live Checkpoint Microscope</h1><div id="info" class="meta">Loading checkpoint...</div></div>
+  <div id="status" class="meta" style="color:var(--ce)">Ready</div>
+</header>
+<main>
+  <div class="bar">
+    <label>Prompt: <input id="prompt" value="if (a) { b = a; }" style="width:260px;" /></label>
+    <label>Target byte: <input id="target" value=" " style="width:50px;" /></label>
+    <label>2D Layer: <select id="layer"></select></label>
+    <label>Head: <select id="head"><option value="0">H0</option><option value="1">H1</option><option value="2">H2</option><option value="3">H3</option></select></label>
+    <label><input type="checkbox" id="w0" /> Ablate ω = 0 (Commutative)</label>
+    <button id="run">Analyze Live</button>
+  </div>
+  <div class="grid">
+    <div class="card">
+      <h2>Byte Logit Lens &amp; Exact Direct Logit Attribution (DLA)</h2>
+      <div id="lens-meta" class="meta" style="margin-bottom:8px;"></div>
+      <table id="lens-tbl"></table>
+    </div>
+    <div class="card">
+      <h2>Exact 2D Householder Transport Kernel |A_{t,s}^{(h)}|</h2>
+      <div id="tr-meta" class="meta" style="margin-bottom:8px;"></div>
+      <canvas id="tr-cv" width="560" height="320"></canvas>
+    </div>
+  </div>
+  <div class="card">
+    <h2>Live Layer Dynamics &amp; g² Dead-Zone Audit</h2>
+    <table id="dyn-tbl"></table>
+  </div>
+</main>
+<script>
+const escByte = b => (b >= 32 && b < 127) ? JSON.stringify(String.fromCharCode(b)) : '0x' + b.toString(16).padStart(2,'0');
+async function loadInfo() {
+  const r = await (await fetch('/api/info')).json();
+  document.getElementById('info').textContent = `D=${r.D} L=${r.L} M=${r.M} (${r.n_total.toLocaleString()} params, opt_step=${r.opt_step}, mean srank/D=${r.mean_srank_ratio.toFixed(3)})`;
+  const sel = document.getElementById('layer');
+  sel.innerHTML = '';
+  for (let l = 3; l < r.L; l += 4) sel.innerHTML += `<option value="${l}">L${l} (2D)</option>`;
+  runAnalyze();
+}
+async function runAnalyze() {
+  document.getElementById('status').textContent = 'Running...';
+  const p = document.getElementById('prompt').value || 'a';
+  const tb = (document.getElementById('target').value || ' ').charCodeAt(0);
+  const l = document.getElementById('layer').value;
+  const h = document.getElementById('head').value;
+  const w0 = document.getElementById('w0').checked ? 1 : 0;
+  const url = `/api/analyze?prompt=${encodeURIComponent(p)}&target=${tb}&layer=${l}&head=${h}&w0=${w0}`;
+  const d = await (await fetch(url)).json();
+  document.getElementById('status').textContent = `OK (recon_err=${d.transport.max_recon_err.toExponential(2)})`;
+
+  document.getElementById('lens-meta').textContent = `Pred=${escByte(d.lens.pred_byte)} | Target=${escByte(d.lens.target_byte)} | Exact DLA sum=${d.lens.dla_sum_target.toFixed(4)} vs logit=${d.lens.final_target_logit.toFixed(4)}`;
+  document.getElementById('lens-tbl').innerHTML =
+    '<tr><th>Stage</th><th>Top Byte</th><th>Top P</th><th>Entropy</th><th>Tgt Rank</th><th>DLA(Tgt)</th><th>DLA(Pred)</th></tr>' +
+    d.lens.layers.map((x, i) => `<tr><td>${i===0?'Embed':'L'+(i-1)}</td><td>${escByte(x.top_byte)}</td><td>${(x.top_prob*100).toFixed(1)}%</td><td>${x.entropy_bits.toFixed(2)}</td><td>#${x.target_rank}</td><td class="${x.dla_target>=0?'pos':'neg'}">${x.dla_target>=0?'+':''}${x.dla_target.toFixed(3)}</td><td class="${x.dla_pred>=0?'pos':'neg'}">${x.dla_pred>=0?'+':''}${x.dla_pred.toFixed(3)}</td></tr>`).join('');
+
+  document.getElementById('dyn-tbl').innerHTML =
+    '<tr><th>Layer</th><th>Type</th><th>mean|g|</th><th>dead g%</th><th>mean|μ|</th><th>θ(deg)</th><th>τ(B)</th><th>comm</th><th>||h||_rms</th><th>2D rank</th></tr>' +
+    d.dynamics.map((x, i) => `<tr><td>L${i}</td><td>${x.is_1d?'1D':'2D'}</td><td>${x.mean_g.toFixed(3)}</td><td>${(x.dead_g_frac*100).toFixed(1)}%</td><td>${x.mean_mu.toFixed(4)}</td><td>${x.mean_theta.toFixed(1)}</td><td>${x.mean_tau.toFixed(1)}</td><td>${x.comm_ratio.toFixed(3)}</td><td>${x.final_rms.toFixed(3)}</td><td>${x.is_1d?'-':x.eff_rank.toFixed(2)}</td></tr>`).join('');
+
+  const tr = d.transport;
+  document.getElementById('tr-meta').textContent = `L${tr.layer} H${tr.head} | eff_rank=${tr.eff_rank.toFixed(2)}/${tr.m_h} | nonlocal=${(tr.nonlocal_mass_frac*100).toFixed(1)}% | peak=(t=${tr.peak_t}←s=${tr.peak_s}, ${(tr.peak_offdiag_ratio*100).toFixed(1)}%)`;
+  const cv = document.getElementById('tr-cv'), ctx = cv.getContext('2d');
+  ctx.clearRect(0,0,cv.width,cv.height);
+  const T = tr.T, ox = 32, oy = 24, sz = 275, cell = sz / Math.max(1, T);
+  let mx = 1e-6; tr.A_mag.forEach(v => { if (v > mx) mx = v; });
+  for (let t = 0; t < T; t++) {
+    for (let s = 0; s < T; s++) {
+      if (s > t) ctx.fillStyle = '#0d121d';
+      else { const v = Math.min(1, tr.A_mag[t*T+s]/mx); ctx.fillStyle = `rgb(${15+v*235|0},${23+v*145|0},${42+(1-v)*90*v*2|0})`; }
+      ctx.fillRect(ox+s*cell, oy+t*cell, Math.max(1,cell-1), Math.max(1,cell-1));
+    }
+    ctx.fillStyle = '#cbd5e1'; ctx.font = '10px monospace'; ctx.textAlign = 'center';
+    const ch = p[t]===' '?'␣':p[t];
+    ctx.fillText(ch, ox+t*cell+cell/2, oy-6);
+    ctx.textAlign = 'right'; ctx.fillText(ch, ox-6, oy+t*cell+cell*0.75);
+  }
+  const bx = 336, bw = 205, maxS = Math.max(1e-6, ...tr.slot_norms);
+  ctx.textAlign = 'left'; ctx.fillStyle = '#38bdf8'; ctx.fillText(`2D Slot Norms (${tr.m_h} slots)`, bx, 14);
+  const rh = Math.min(24, Math.floor(275 / tr.m_h));
+  for (let m = 0; m < tr.m_h; m++) {
+    const y = oy + m * rh;
+    ctx.fillStyle = '#161e2e'; ctx.fillRect(bx, y, bw, Math.max(2, rh - 2));
+    ctx.fillStyle = m < tr.m_h/2 ? '#38bdf8' : '#34d399';
+    ctx.fillRect(bx, y, (tr.slot_norms[m]/maxS)*bw, Math.max(2, rh - 2));
+  }
+}
+document.getElementById('run').onclick = runAnalyze;
+loadInfo();
+</script>
+</body>
+</html>
