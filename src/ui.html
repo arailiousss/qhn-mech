@@ -58,6 +58,18 @@
     <h2>Live Layer Dynamics &amp; g² Dead-Zone Audit</h2>
     <table id="dyn-tbl"></table>
   </div>
+  <div class="card">
+    <h2>Live Layer × Position Causal Patching Heatmap &amp; ω = 0 Ablation</h2>
+    <div class="bar" style="margin-bottom:10px; padding:8px 10px;">
+      <label>Clean: <input id="p-clean" value="a=7; b=2; a=" style="width:160px;" /></label>
+      <label>Corrupt: <input id="p-corrupt" value="a=2; b=7; a=" style="width:160px;" /></label>
+      <label>Clean byte: <input id="p-cb" value="7" style="width:42px;" /></label>
+      <label>Foil byte: <input id="p-xb" value="2" style="width:42px;" /></label>
+      <button id="run-patch">Run L×T Patch</button>
+      <span id="patch-meta" class="meta"></span>
+    </div>
+    <canvas id="patch-cv" width="900" height="180"></canvas>
+  </div>
 </main>
 <script>
 const escByte = b => (b >= 32 && b < 127) ? JSON.stringify(String.fromCharCode(b)) : '0x' + b.toString(16).padStart(2,'0');
@@ -117,6 +129,27 @@ async function runAnalyze() {
   }
 }
 document.getElementById('run').onclick = runAnalyze;
+async function runPatch() {
+  const c = document.getElementById('p-clean').value, x = document.getElementById('p-corrupt').value;
+  const cb = (document.getElementById('p-cb').value||'7').charCodeAt(0), xb = (document.getElementById('p-xb').value||'2').charCodeAt(0);
+  const d = await (await fetch(`/api/patch?clean=${encodeURIComponent(c)}&corrupt=${encodeURIComponent(x)}&cb=${cb}&xb=${xb}`)).json();
+  document.getElementById('patch-meta').textContent = `clean_ld=${d.clean_ld.toFixed(3)} | corrupt_ld=${d.corrupt_ld.toFixed(3)} | w=0_ld=${d.w0_ld.toFixed(3)}`;
+  const cv = document.getElementById('patch-cv'), ctx = cv.getContext('2d');
+  cv.height = Math.max(120, d.L * 22 + 34);
+  ctx.clearRect(0,0,cv.width,cv.height);
+  const ox = 44, oy = 24, cw = Math.min(48, (cv.width - ox - 16) / Math.max(1, d.T)), ch = 20;
+  for (let l = 0; l < d.L; l++) {
+    ctx.fillStyle = '#94a3b8'; ctx.font = '11px monospace'; ctx.textAlign = 'right';
+    ctx.fillText('L'+l, ox - 8, oy + l*ch + 14);
+    for (let t = 0; t < d.T; t++) {
+      const v = Math.max(-1, Math.min(1, d.grid[l*d.T + t]));
+      ctx.fillStyle = v >= 0 ? `rgba(52,211,153,${0.12 + 0.85*v})` : `rgba(251,113,133,${0.12 + 0.85*(-v)})`;
+      ctx.fillRect(ox + t*cw, oy + l*ch, cw - 2, ch - 2);
+      if (l === 0) { ctx.fillStyle = '#cbd5e1'; ctx.textAlign = 'center'; ctx.fillText(c[t]===' '?'␣':c[t], ox + t*cw + cw/2, oy - 7); }
+    }
+  }
+}
+document.getElementById('run-patch').onclick = runPatch;
 loadInfo();
 </script>
 </body>

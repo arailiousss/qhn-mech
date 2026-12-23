@@ -154,3 +154,42 @@ pub fn runSlotAblationSweep(
     }
     return out;
 }
+
+/// Full `Layer x Position` (`L * T`) clean->corrupt activation patching recovery grid.
+pub fn runLayerPosGrid(
+    model: *const cpu.CpuModel,
+    gpa: std.mem.Allocator,
+    clean: []const u8,
+    corrupt: []const u8,
+    clean_b: u8,
+    corrupt_b: u8,
+) ![]f32 {
+    if (clean.len == 0 or clean.len != corrupt.len) return error.PromptLengthMismatch;
+    const T = clean.len;
+    const L = model.lay.L;
+    const D = model.lay.D;
+    var s = try cpu.Scratch.init(gpa, D, model.lay.M, model.lay.P);
+    defer s.deinit(gpa);
+    const st = try gpa.alloc(f32, model.lay.stateFloats());
+    defer gpa.free(st);
+    const dx_clean = try gpa.alloc(f32, T * L * D);
+    defer gpa.free(dx_clean);
+    var rec = trace.Recorder{ .dx_buf = dx_clean };
+
+    const log_clean = runPromptLogits(model, &s, st, clean, .{}, &rec);
+    const log_corrupt = runPromptLogits(model, &s, st, corrupt, .{}, null);
+    const gap = (log_clean[clean_b] - log_clean[corrupt_b]) - (log_corrupt[clean_b] - log_corrupt[corrupt_b]);
+    const corrupt_ld = log_corrupt[clean_b] - log_corrupt[corrupt_b];
+
+    const grid = try gpa.alloc(f32, L * T);
+    for (0..L) |l| {
+        for (0..T) |pos| {
+            const lp = runPromptLogits(model, &s, st, corrupt, .{
+                .patch_layer = .{ .layer = l, .pos = pos, .src_dx = dx_clean, .L = L, .D = D },
+            }, null);
+            const ld = lp[clean_b] - lp[corrupt_b];
+            grid[l * T + pos] = if (@abs(gap) > 1.0e-7) (ld - corrupt_ld) / gap else 0.0;
+        }
+    }
+    return grid;
+}

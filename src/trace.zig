@@ -17,8 +17,12 @@ pub const Intervention = struct {
     ablate_omega_layer: ?usize = null,
     /// Zero a single layer's residual output `W_out * y`.
     ablate_layer: ?usize = null,
+    /// Bitmask of layers to zero-ablate (`(mask >> l) & 1 != 0`, supports up to `L <= 64`).
+    ablate_layer_mask: u64 = 0,
     /// Zero a single 2D head's contribution `y_h`.
     ablate_head: ?struct { layer: usize, head: usize } = null,
+    /// Per-layer 4-bit head ablation mask (`(mask[l] >> h) & 1 != 0`).
+    ablate_head_mask: ?[]const u8 = null,
     /// Zero and freeze a single 2D memory slot `H[slot, :]`.
     ablate_slot: ?struct { layer: usize, head: usize, slot: usize } = null,
     /// Zero a residual width slice `[start .. start + len)` (e.g. an ancestral 256-wide T1 subspace).
@@ -27,7 +31,11 @@ pub const Intervention = struct {
     patch_layer: ?struct { layer: usize, pos: ?usize, src_dx: []const f32, L: usize, D: usize } = null,
     /// Patch ALL layers' `dx` from a captured clean run (boundary verification check).
     patch_all_dx: ?struct { src_dx: []const f32, L: usize, D: usize } = null,
+    /// Splice/replace residual stream `x` right after stage `stage` (`0` = embed, `l + 1` = post-layer `l`).
+    replace_residual: ?struct { stage: usize, fn_ptr: *const fn (ctx: *const anyopaque, x: []f32) void, ctx: *const anyopaque } = null,
 };
+
+pub const CaptureSite = enum { residual, layer_out, state_1d };
 
 /// Per-layer dynamical summary aggregated across a byte sequence.
 pub const LayerDynStats = struct {
@@ -222,6 +230,7 @@ pub fn stepByteHooked(
         const end = @min(D, sub.start + sub.len);
         if (sub.start < end) @memset(s.x[sub.start..end], 0.0);
     }
+    if (iv.replace_residual) |rr| if (rr.stage == 0) rr.fn_ptr(rr.ctx, s.x);
     if (rec) |rc| if (rc.x_snap) |xs| @memcpy(xs[0..D], s.x);
 
     for (0..L) |l| {
@@ -283,13 +292,11 @@ pub fn stepByteHooked(
                     }
                 }
                 quat.step2d(H_lh, s.ug[h * d_h ..][0..d_h], s.a[0..m_h], s.q[0..m_h], gate, s.al[0..m_h], s.kv[0..d_h], s.dlt[0..d_h], s.y[h * d_h ..][0..d_h]);
-                if (iv.ablate_slot) |as| {
-                    if (as.layer == l and as.head == h and as.slot < m_h) {
-                        @memset(H_lh[as.slot * d_h ..][0..d_h], 0.0);
-                    }
-                }
                 if (iv.ablate_head) |ah| {
                     if (ah.layer == l and ah.head == h) @memset(s.y[h * d_h ..][0..d_h], 0.0);
+                }
+                if (iv.ablate_head_mask) |hm_arr| {
+                    if (l < hm_arr.len and ((hm_arr[l] >> @intCast(h)) & 1) != 0) @memset(s.y[h * d_h ..][0..d_h], 0.0);
                 }
                 if (rec) |rc| {
                     if (rc.dyn) |dy| {
@@ -352,7 +359,8 @@ pub fn stepByteHooked(
             (pl.layer == l and (pl.pos == null or pl.pos.? == step_idx))
         else
             false;
-        const zero_layer = iv.ablate_layer != null and iv.ablate_layer.? == l;
+        const zero_layer = (iv.ablate_layer != null and iv.ablate_layer.? == l) or
+            (l < 64 and ((iv.ablate_layer_mask >> @intCast(l)) & 1) != 0);
 
         for (0..D) |r| {
             var dv: f32 = if (zero_layer)
@@ -370,6 +378,7 @@ pub fn stepByteHooked(
             if (dx_dst) |dd| dd[r] = dv;
             if (dx_all_dst) |da| da[r] = dv;
         }
+        if (iv.replace_residual) |rr| if (rr.stage == l + 1) rr.fn_ptr(rr.ctx, s.x);
         if (rec) |rc| if (rc.x_snap) |xs| @memcpy(xs[(l + 1) * D ..][0..D], s.x);
     }
 
@@ -561,4 +570,44 @@ pub fn collectDynamics(
     }
     finalizeDynamics(model, st, dyn);
     return dyn;
+}
+
+/// Capture `[data.len * D]` activation matrix from `layer` at `site` (`.residual` captures post-layer `x_{l+1}`).
+pub fn collectActivations(
+    model: *const cpu.CpuModel,
+    gpa: std.mem.Allocator,
+    data: []const u8,
+    layer: usize,
+    site: CaptureSite,
+    iv: Intervention,
+) ![]f32 {
+    if (layer >= model.lay.L) return error.InvalidLayer;
+    if (site == .state_1d and !model.lay.is1d(layer)) return error.NotA1dLayer;
+    const D = model.lay.D;
+    const L = model.lay.L;
+    var s = try cpu.Scratch.init(gpa, D, model.lay.M, model.lay.P);
+    defer s.deinit(gpa);
+    const st = try gpa.alloc(f32, model.lay.stateFloats());
+    defer gpa.free(st);
+    @memset(st, 0.0);
+
+    const x_snap = try gpa.alloc(f32, (L + 1) * D);
+    defer gpa.free(x_snap);
+    const dx_cur = try gpa.alloc(f32, L * D);
+    defer gpa.free(dx_cur);
+    const out = try gpa.alloc(f32, data.len * D);
+    errdefer gpa.free(out);
+
+    var rec = Recorder{ .x_snap = x_snap, .dx_cur = dx_cur };
+    var logits: [256]f32 = undefined;
+    for (data, 0..) |b, t| {
+        stepByteHooked(model, &s, st, b, t, iv, &rec, &logits);
+        const src: []const f32 = switch (site) {
+            .residual => x_snap[(layer + 1) * D ..][0..D],
+            .layer_out => dx_cur[layer * D ..][0..D],
+            .state_1d => st[model.lay.offState(layer)..][0..D],
+        };
+        @memcpy(out[t * D ..][0..D], src);
+    }
+    return out;
 }

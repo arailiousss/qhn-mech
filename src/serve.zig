@@ -6,6 +6,7 @@ const cpu = qhn.cpu;
 const trace = @import("trace.zig");
 const transport = @import("transport.zig");
 const spectral = @import("spectral.zig");
+const patch = @import("patch.zig");
 
 const UI_HTML = @embedFile("ui.html");
 
@@ -146,6 +147,32 @@ pub fn runServer(model: *const cpu.CpuModel, gpa: std.mem.Allocator, io: std.Io,
                 try out.print(gpa, "{d:.5}", .{v});
             }
             try out.appendSlice(gpa, "]}}");
+            sendResponse(&w.interface, "application/json", out.items);
+        } else if (std.mem.startsWith(u8, target_url, "/api/patch")) {
+            const qm = std.mem.indexOfScalar(u8, target_url, '?');
+            const qs = if (qm) |idx| target_url[idx + 1 ..] else "";
+            const c_full = urlDecode(gpa, queryParam(qs, "clean") orelse "a=7; b=2; a=") catch continue;
+            defer gpa.free(c_full);
+            const x_full = urlDecode(gpa, queryParam(qs, "corrupt") orelse "a=2; b=7; a=") catch continue;
+            defer gpa.free(x_full);
+            const n = @min(@min(c_full.len, x_full.len), 48);
+            if (n == 0) continue;
+            const cb: u8 = if (queryParam(qs, "cb")) |s| std.fmt.parseInt(u8, s, 10) catch '7' else '7';
+            const xb: u8 = if (queryParam(qs, "xb")) |s| std.fmt.parseInt(u8, s, 10) catch '2' else '2';
+            var pr = patch.runCausalPatch(model, gpa, c_full[0..n], x_full[0..n], cb, xb) catch continue;
+            defer pr.deinit(gpa);
+            const grid = patch.runLayerPosGrid(model, gpa, c_full[0..n], x_full[0..n], cb, xb) catch continue;
+            defer gpa.free(grid);
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            try out.print(gpa, "{{\"L\":{d},\"T\":{d},\"clean_ld\":{d:.5},\"corrupt_ld\":{d:.5},\"w0_ld\":{d:.5},\"grid\":[", .{
+                model.lay.L, n, pr.clean_ld, pr.corrupt_ld, pr.omega0_clean_ld,
+            });
+            for (grid, 0..) |v, i| {
+                if (i > 0) try out.append(gpa, ',');
+                try out.print(gpa, "{d:.4}", .{v});
+            }
+            try out.appendSlice(gpa, "]}");
             sendResponse(&w.interface, "application/json", out.items);
         } else {
             sendResponse(&w.interface, "text/plain", "Not Found");

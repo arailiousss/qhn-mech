@@ -223,6 +223,36 @@ fn runMqarUpdate(
     };
 }
 
+const PairedAcc = struct {
+    n_q: usize = 0,
+    hit: usize = 0,
+    hit_w0: usize = 0,
+    bpb: f64 = 0.0,
+    bpb_w0: f64 = 0.0,
+
+    fn record(self: *PairedAcc, pass: usize, is_hit: bool, ce: f64) void {
+        if (pass == 0) {
+            if (is_hit) self.hit += 1;
+            self.bpb += ce;
+            self.n_q += 1;
+        } else {
+            if (is_hit) self.hit_w0 += 1;
+            self.bpb_w0 += ce;
+        }
+    }
+
+    fn finish(self: PairedAcc) PairedTaskResult {
+        const qf: f64 = @floatFromInt(@max(@as(usize, 1), self.n_q));
+        return .{
+            .n_queries = self.n_q,
+            .acc = @as(f64, @floatFromInt(self.hit)) / qf,
+            .acc_w0 = @as(f64, @floatFromInt(self.hit_w0)) / qf,
+            .bpb = self.bpb / qf,
+            .bpb_w0 = self.bpb_w0 / qf,
+        };
+    }
+};
+
 fn runDyck4(
     model: *const cpu.CpuModel,
     s: *cpu.Scratch,
@@ -237,11 +267,7 @@ fn runDyck4(
     var stack: [16]u8 = undefined;
     var seq: [64]u8 = undefined;
     var logits: [256]f32 = undefined;
-    var n_q: usize = 0;
-    var hit: usize = 0;
-    var hit_w0: usize = 0;
-    var bpb: f64 = 0.0;
-    var bpb_w0: f64 = 0.0;
+    var acc = PairedAcc{};
 
     for (0..n_episodes) |_| {
         const depth = rng.intRangeAtMost(usize, 2, 8);
@@ -272,28 +298,12 @@ fn runDyck4(
                 trace.stepByteHooked(model, s, st, seq[t], t, iv, null, &logits);
                 if (t + 1 >= close_start) {
                     const tgt = seq[t + 1];
-                    const ev = evalCandidates(&logits, closes[0..], tgt);
-                    const ce = trace.crossEntropyBits(&logits, tgt);
-                    if (pass == 0) {
-                        if (ev.hit) hit += 1;
-                        bpb += ce;
-                        n_q += 1;
-                    } else {
-                        if (ev.hit) hit_w0 += 1;
-                        bpb_w0 += ce;
-                    }
+                    acc.record(pass, evalCandidates(&logits, closes[0..], tgt).hit, trace.crossEntropyBits(&logits, tgt));
                 }
             }
         }
     }
-    const qf: f64 = @floatFromInt(@max(@as(usize, 1), n_q));
-    return .{
-        .n_queries = n_q,
-        .acc = @as(f64, @floatFromInt(hit)) / qf,
-        .acc_w0 = @as(f64, @floatFromInt(hit_w0)) / qf,
-        .bpb = bpb / qf,
-        .bpb_w0 = bpb_w0 / qf,
-    };
+    return acc.finish();
 }
 
 fn runInduction(
@@ -308,48 +318,27 @@ fn runInduction(
     const alpha = "abcdefghijklmnopqrstuvwxyz";
     var seq: [96]u8 = undefined;
     var logits: [256]f32 = undefined;
-    var n_q: usize = 0;
-    var hit: usize = 0;
-    var hit_w0: usize = 0;
-    var bpb: f64 = 0.0;
-    var bpb_w0: f64 = 0.0;
+    var acc = PairedAcc{};
 
     for (0..n_episodes) |_| {
         // Generate a random 16-byte motif and repeat it after a 16-byte spacer; score copied suffix.
         for (0..16) |i| seq[i] = alpha[rng.intRangeLessThan(usize, 0, alpha.len)];
         for (16..32) |i| seq[i] = ' ';
         for (0..16) |i| seq[32 + i] = seq[i];
-        const len: usize = 48;
 
         for (0..2) |pass| {
             @memset(st, 0.0);
             const iv: trace.Intervention = if (pass == 1) .{ .ablate_omega = true } else .{};
-            for (0..len - 1) |t| {
+            for (0..47) |t| {
                 trace.stepByteHooked(model, s, st, seq[t], t, iv, null, &logits);
                 if (t >= 34) {
                     const tgt = seq[t + 1];
-                    const ev = evalCandidates(&logits, alpha[0..], tgt);
-                    const ce = trace.crossEntropyBits(&logits, tgt);
-                    if (pass == 0) {
-                        if (ev.hit) hit += 1;
-                        bpb += ce;
-                        n_q += 1;
-                    } else {
-                        if (ev.hit) hit_w0 += 1;
-                        bpb_w0 += ce;
-                    }
+                    acc.record(pass, evalCandidates(&logits, alpha[0..], tgt).hit, trace.crossEntropyBits(&logits, tgt));
                 }
             }
         }
     }
-    const qf: f64 = @floatFromInt(@max(@as(usize, 1), n_q));
-    return .{
-        .n_queries = n_q,
-        .acc = @as(f64, @floatFromInt(hit)) / qf,
-        .acc_w0 = @as(f64, @floatFromInt(hit_w0)) / qf,
-        .bpb = bpb / qf,
-        .bpb_w0 = bpb_w0 / qf,
-    };
+    return acc.finish();
 }
 
 fn lehmerRank5(p: [5]u8) u8 {
@@ -388,11 +377,7 @@ fn runS5Multi(
 
     var seq: [32]u8 = undefined;
     var logits: [256]f32 = undefined;
-    var n_q: usize = 0;
-    var hit: usize = 0;
-    var hit_w0: usize = 0;
-    var bpb: f64 = 0.0;
-    var bpb_w0: f64 = 0.0;
+    var acc = PairedAcc{};
 
     for (0..n_episodes) |_| {
         var perm = [5]u8{ 0, 1, 2, 3, 4 };
@@ -408,26 +393,10 @@ fn runS5Multi(
             @memset(st, 0.0);
             const iv: trace.Intervention = if (pass == 1) .{ .ablate_omega = true } else .{};
             for (0..32) |t| trace.stepByteHooked(model, s, st, seq[t], t, iv, null, &logits);
-            const ev = evalCandidates(&logits, &cands, target_rank);
-            const ce = trace.crossEntropyBits(&logits, target_rank);
-            if (pass == 0) {
-                if (ev.hit) hit += 1;
-                bpb += ce;
-                n_q += 1;
-            } else {
-                if (ev.hit) hit_w0 += 1;
-                bpb_w0 += ce;
-            }
+            acc.record(pass, evalCandidates(&logits, &cands, target_rank).hit, trace.crossEntropyBits(&logits, target_rank));
         }
     }
-    const qf: f64 = @floatFromInt(@max(@as(usize, 1), n_q));
-    return .{
-        .n_queries = n_q,
-        .acc = @as(f64, @floatFromInt(hit)) / qf,
-        .acc_w0 = @as(f64, @floatFromInt(hit_w0)) / qf,
-        .bpb = bpb / qf,
-        .bpb_w0 = bpb_w0 / qf,
-    };
+    return acc.finish();
 }
 
 fn runSaturation(
